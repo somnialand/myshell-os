@@ -1,0 +1,33 @@
+pwd
+ls
+cat fruits.txt
+cat fruits.txt | wc -l
+cat fruits.txt | grep ap
+cat fruits.txt | grep ap | wc -l
+
+echo "dong 1" > out.txt
+echo "dong 2" >> out.txt
+cat < out.txt
+cat out.txt | wc -l
+rm -f out.txt
+
+echo a     b
+echo "a     b"
+echo 'a     b'
+
+echo "Dang o: `pwd`"
+echo 'Dang o: `pwd`'
+
+echo note*.txt
+echo note?.txt
+echo *.log
+echo "*.txt"
+echo '*.txt'
+
+sleep 5 &
+ps
+
+lenh_khong_ton_tai
+cat < khong_co_file.txt
+
+exit
