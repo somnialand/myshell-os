@@ -90,6 +90,8 @@ void execute_line(const char *raw_line) {
     }
 
     pid_t pids[MAX_CMDS];
+    for (int i = 0; i < MAX_CMDS; i++) pids[i] = -1;
+
     for (int i = 0; i < pl.num_cmds; i++) {
         pids[i] = fork();
         if (pids[i] < 0) {
@@ -98,37 +100,59 @@ void execute_line(const char *raw_line) {
         }
 
         if (pids[i] == 0) {
-            /* Tiến trình con: khôi phục hành vi tín hiệu mặc định */
-            signal(SIGINT, SIG_DFL);
-            signal(SIGTSTP, SIG_DFL);
+            /* Lệnh foreground nhận Ctrl+C bình thường; lệnh nền bỏ qua Ctrl+C */
+            signal(SIGINT, pl.background ? SIG_IGN : SIG_DFL);
+            signal(SIGTSTP, pl.background ? SIG_IGN : SIG_DFL);
             signal(SIGCHLD, SIG_DFL);
 
-            /* Nối đầu đọc từ pipe trước (nếu không phải lệnh đầu) */
-            if (i > 0) {
-                dup2(pipes[i - 1][0], STDIN_FILENO);
-            }
-            /* Nối đầu ghi sang pipe sau (nếu không phải lệnh cuối) */
-            if (i < num_pipes) {
-                dup2(pipes[i][1], STDOUT_FILENO);
+            /* Lệnh nền không có < file thì nối stdin vào /dev/null để tránh tranh bàn phím */
+            if (pl.background && i == 0 && !pl.cmds[i].in_file) {
+                int devnull = open("/dev/null", O_RDONLY);
+                if (devnull >= 0) {
+                    dup2(devnull, STDIN_FILENO);
+                    close(devnull);
+                }
             }
 
-            /* Đóng toàn bộ file descriptor của các pipe sau khi đã dup2 */
+            if (i > 0) dup2(pipes[i - 1][0], STDIN_FILENO);
+            if (i < num_pipes) dup2(pipes[i][1], STDOUT_FILENO);
+
             for (int j = 0; j < num_pipes; j++) {
                 close(pipes[j][0]);
                 close(pipes[j][1]);
             }
 
-            if (apply_redirections(&pl.cmds[i]) < 0) {
-                exit(1);
-            }
-
-            if (is_builtin(pl.cmds[i].argv[0])) {
-                exit(run_builtin(&pl.cmds[i]));
-            }
+            if (apply_redirections(&pl.cmds[i]) < 0) exit(1);
+            if (is_builtin(pl.cmds[i].argv[0])) exit(run_builtin(&pl.cmds[i]));
 
             execvp(pl.cmds[i].argv[0], pl.cmds[i].argv);
             perror(pl.cmds[i].argv[0]);
             exit(errno == EACCES ? 126 : 127);
+        }
+    }
+/* Tiến trình cha đóng toàn bộ pipe để tiến trình đọc nhận được EOF */
+    for (int i = 0; i < num_pipes; i++) {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
+    }
+
+    if (pl.background) {
+        pid_t last_pid = -1;
+        for (int i = pl.num_cmds - 1; i >= 0; i--) {
+            if (pids[i] > 0) {
+                last_pid = pids[i];
+                break;
+            }
+        }
+        if (last_pid > 0) {
+            printf("[bg] started pid %d\n", last_pid);
+            fflush(stdout);
+        }
+    } else {
+        for (int i = 0; i < pl.num_cmds; i++) {
+            if (pids[i] > 0) {
+                while (waitpid(pids[i], NULL, 0) < 0 && errno == EINTR);
+            }
         }
     }
 
