@@ -1,6 +1,37 @@
 #include "shell.h"
 
-/* Bước 1: Thực thi lệnh trong cặp dấu huyền `...` và thay thế bằng stdout của nó */
+/* Hàm phụ: nối 1 ký tự vào buffer động, kiểm tra NULL khi realloc */
+static int append_char(char **buf, size_t *len, size_t *cap, char ch) {
+    if (*len + 2 >= *cap) {
+        size_t new_cap = (*cap) * 2;
+        char *tmp = realloc(*buf, new_cap);
+        if (!tmp) {
+            perror("realloc");
+            return -1;
+        }
+        *buf = tmp;
+        *cap = new_cap;
+    }
+    (*buf)[(*len)++] = ch;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+/* Giải phóng toàn bộ bộ nhớ động bên trong 1 Command */
+static void free_command(Command *cmd) {
+    for (int i = 0; i < cmd->argc; i++) {
+        free(cmd->argv[i]);
+        cmd->argv[i] = NULL;
+    }
+    cmd->argc = 0;
+    free(cmd->in_file);
+    cmd->in_file = NULL;
+    free(cmd->out_file);
+    cmd->out_file = NULL;
+    cmd->append_out = 0;
+}
+
+/* Bước 1: Thực thi lệnh trong cặp dấu huyền `...` (hỗ trợ in_dq và escape \) */
 char *expand_backticks(const char *input) {
     size_t cap = MAX_LINE;
     size_t len = 0;
@@ -9,24 +40,85 @@ char *expand_backticks(const char *input) {
     result[0] = '\0';
 
     int in_sq = 0;
+    int in_dq = 0;
+
     for (size_t i = 0; input[i] != '\0'; i++) {
-        if (input[i] == '\'') {
-            in_sq = !in_sq;
+        char c = input[i];
+
+        /* Xử lý escape \ khi không ở trong ngoặc đơn */
+        if (!in_sq && c == '\\') {
+            char next = input[i + 1];
+            if (in_dq) {
+                /* Trong ngoặc kép: chỉ giữ escape cho ", `, \ để không phá \n, \t, \. */
+                if (next == '"' || next == '`' || next == '\\') {
+                    if (append_char(&result, &len, &cap, '\\') < 0 ||
+                        append_char(&result, &len, &cap, next) < 0) {
+                        free(result);
+                        return NULL;
+                    }
+                    i++;
+                    continue;
+                }
+            } else if (next != '\0') {
+                /* Ngoài ngoặc: giữ nguyên cặp \x để bước parse sau xử lý */
+                if (append_char(&result, &len, &cap, '\\') < 0 ||
+                    append_char(&result, &len, &cap, next) < 0) {
+                    free(result);
+                    return NULL;
+                }
+                i++;
+                continue;
+            }
         }
 
-        if (input[i] == '`' && !in_sq) {
-            size_t start = i + 1;
-            size_t end = start;
-            while (input[end] != '\0' && input[end] != '`') {
-                end++;
+        if (c == '\'' && !in_dq) {
+            in_sq = !in_sq;
+            if (append_char(&result, &len, &cap, c) < 0) {
+                free(result);
+                return NULL;
             }
-            if (input[end] == '\0') {
-                fprintf(stderr, "Syntax error: unclosed backtick `\n");
+            continue;
+        }
+
+        if (c == '"' && !in_sq) {
+            in_dq = !in_dq;
+            if (append_char(&result, &len, &cap, c) < 0) {
+                free(result);
+                return NULL;
+            }
+            continue;
+        }
+
+        if (c == '`' && !in_sq) {
+            size_t rem = strlen(input + i);
+            char *subcmd = malloc(rem + 1);
+            if (!subcmd) {
+                perror("malloc");
                 free(result);
                 return NULL;
             }
 
-            char *subcmd = strndup(input + start, end - start);
+            size_t slen = 0;
+            size_t end = i + 1;
+            while (input[end] != '\0' && input[end] != '`') {
+                if (input[end] == '\\' &&
+                    (input[end + 1] == '`' || input[end + 1] == '\\' ||
+                     (in_dq && input[end + 1] == '"'))) {
+                    subcmd[slen++] = input[end + 1];
+                    end += 2;
+                } else {
+                    subcmd[slen++] = input[end++];
+                }
+            }
+
+            if (input[end] == '\0') {
+                fprintf(stderr, "Syntax error: unclosed backtick `\n");
+                free(subcmd);
+                free(result);
+                return NULL;
+            }
+            subcmd[slen] = '\0';
+
             int pfd[2];
             if (pipe(pfd) < 0) {
                 perror("pipe");
@@ -50,6 +142,8 @@ char *expand_backticks(const char *input) {
                 dup2(pfd[1], STDOUT_FILENO);
                 close(pfd[1]);
                 execute_line(subcmd);
+                free(subcmd);
+                free(result);
                 exit(0);
             }
 
@@ -59,8 +153,18 @@ char *expand_backticks(const char *input) {
             size_t sub_start = len;
             while ((n = read(pfd[0], buf, sizeof(buf))) > 0) {
                 while (len + (size_t)n + 1 >= cap) {
-                    cap *= 2;
-                    result = realloc(result, cap);
+                    size_t new_cap = cap * 2;
+                    char *tmp = realloc(result, new_cap);
+                    if (!tmp) {
+                        perror("realloc");
+                        close(pfd[0]);
+                        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR);
+                        free(subcmd);
+                        free(result);
+                        return NULL;
+                    }
+                    result = tmp;
+                    cap = new_cap;
                 }
                 memcpy(result + len, buf, (size_t)n);
                 len += (size_t)n;
@@ -76,37 +180,52 @@ char *expand_backticks(const char *input) {
             free(subcmd);
             i = end;
         } else {
-            if (len + 2 >= cap) {
-                cap *= 2;
-                result = realloc(result, cap);
+            if (append_char(&result, &len, &cap, c) < 0) {
+                free(result);
+                return NULL;
             }
-            result[len++] = input[i];
-            result[len] = '\0';
         }
     }
     return result;
 }
 
-static void add_arg_with_glob(Command *cmd, const char *literal, const char *pattern, int has_wildcard) {
+static int add_arg_with_glob(Command *cmd, const char *literal, const char *pattern, int has_wildcard) {
     if (!has_wildcard) {
         if (cmd->argc < MAX_ARGS - 1) {
-            cmd->argv[cmd->argc++] = strdup(literal);
+            char *dup = strdup(literal);
+            if (!dup) {
+                perror("strdup");
+                return -1;
+            }
+            cmd->argv[cmd->argc++] = dup;
         }
-        return;
+        return 0;
     }
 
     glob_t g;
-    int ret = glob(pattern, GLOB_NOCHECK, NULL, &g);
+    int ret = glob(pattern, 0, NULL, &g);
     if (ret == 0) {
         for (size_t i = 0; i < g.gl_pathc && cmd->argc < MAX_ARGS - 1; i++) {
-            cmd->argv[cmd->argc++] = strdup(g.gl_pathv[i]);
+            char *dup = strdup(g.gl_pathv[i]);
+            if (!dup) {
+                perror("strdup");
+                globfree(&g);
+                return -1;
+            }
+            cmd->argv[cmd->argc++] = dup;
         }
         globfree(&g);
     } else {
         if (cmd->argc < MAX_ARGS - 1) {
-            cmd->argv[cmd->argc++] = strdup(literal);
+            char *dup = strdup(literal);
+            if (!dup) {
+                perror("strdup");
+                return -1;
+            }
+            cmd->argv[cmd->argc++] = dup;
         }
     }
+    return 0;
 }
 
 /* Tách 1 cụm lệnh (giữa các dấu |) thành argv, file redirection và bung wildcards */
@@ -127,8 +246,9 @@ static int parse_single_command(const char *seg, Command *cmd) {
                 i++;
             }
             while (isspace((unsigned char)seg[i])) i++;
-            if (seg[i] == '\0') {
+            if (seg[i] == '\0' || seg[i] == '<' || seg[i] == '>') {
                 fprintf(stderr, "Syntax error: missing filename after redirection\n");
+                free_command(cmd);
                 return -1;
             }
 
@@ -136,29 +256,56 @@ static int parse_single_command(const char *seg, Command *cmd) {
             size_t fidx = 0;
             int in_sq = 0, in_dq = 0;
             while (seg[i] != '\0' && (in_sq || in_dq || (!isspace((unsigned char)seg[i]) && seg[i] != '<' && seg[i] != '>'))) {
-                if (seg[i] == '\'' && !in_dq) {
+                char c = seg[i];
+                if (!in_sq && c == '\\') {
+                    char next = seg[i + 1];
+                    if (in_dq) {
+                        if (next == '"' || next == '`' || next == '\\') {
+                            if (fidx + 1 < MAX_LINE) fname[fidx++] = next;
+                            i += 2;
+                            continue;
+                        }
+                    } else if (next != '\0') {
+                        if (fidx + 1 < MAX_LINE) fname[fidx++] = next;
+                        i += 2;
+                        continue;
+                    }
+                }
+
+                if (c == '\'' && !in_dq) {
                     in_sq = !in_sq;
-                } else if (seg[i] == '"' && !in_sq) {
+                } else if (c == '"' && !in_sq) {
                     in_dq = !in_dq;
                 } else {
-                    fname[fidx++] = seg[i];
+                    if (fidx + 1 < MAX_LINE) fname[fidx++] = c;
                 }
                 i++;
             }
+            if (in_sq || in_dq) {
+                fprintf(stderr, "Syntax error: unclosed quote\n");
+                free_command(cmd);
+                return -1;
+            }
             fname[fidx] = '\0';
 
+            char *dup = strdup(fname);
+            if (!dup) {
+                perror("strdup");
+                free_command(cmd);
+                return -1;
+            }
             if (op == '<') {
                 free(cmd->in_file);
-                cmd->in_file = strdup(fname);
+                cmd->in_file = dup;
             } else {
                 free(cmd->out_file);
-                cmd->out_file = strdup(fname);
+                cmd->out_file = dup;
                 cmd->append_out = is_append;
             }
             continue;
         }
 
-        /* Phân tích tham số thông thường kèm xử lý ngoặc đơn/kép và wildcards */
+        /* Phân tích tham số thông thường kèm xử lý ngoặc đơn/kép, escape \ và wildcards */
         char literal[MAX_LINE];
         char pattern[MAX_LINE];
         size_t lidx = 0, pidx = 0;
@@ -166,22 +313,44 @@ static int parse_single_command(const char *seg, Command *cmd) {
         int has_wildcard = 0;
 
         while (seg[i] != '\0' && (in_sq || in_dq || (!isspace((unsigned char)seg[i]) && seg[i] != '<' && seg[i] != '>'))) {
-            if (seg[i] == '\'' && !in_dq) {
+            char c = seg[i];
+            if (!in_sq && c == '\\') {
+                char next = seg[i + 1];
+                if ((in_dq && (next == '"' || next == '`' || next == '\\')) ||
+                    (!in_dq && next != '\0')) {
+                    if (lidx + 1 < MAX_LINE) literal[lidx++] = next;
+                    if (next == '*' || next == '?' || next == '[' || next == '\\') {
+                        if (pidx + 2 < MAX_LINE) {
+                            pattern[pidx++] = '\\';
+                            pattern[pidx++] = next;
+                        }
+                    } else {
+                        if (pidx + 1 < MAX_LINE) pattern[pidx++] = next;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+
+            if (c == '\'' && !in_dq) {
                 in_sq = !in_sq;
-            } else if (seg[i] == '"' && !in_sq) {
+            } else if (c == '"' && !in_sq) {
                 in_dq = !in_dq;
             } else {
-                char c = seg[i];
-                literal[lidx++] = c;
+                if (lidx + 1 < MAX_LINE) literal[lidx++] = c;
                 if ((c == '*' || c == '?') && !in_sq && !in_dq) {
                     has_wildcard = 1;
-                    pattern[pidx++] = c;
+                    if (pidx + 1 < MAX_LINE) pattern[pidx++] = c;
                 } else {
-                    /* Escape ký tự đặc biệt nếu nó nằm trong ngoặc để glob() không bung nhầm */
+                    /* Escape ký tự đặc biệt nếu nằm trong ngoặc để glob() không bung nhầm */
                     if ((c == '*' || c == '?' || c == '[' || c == '\\') && (in_sq || in_dq)) {
-                        pattern[pidx++] = '\\';
+                        if (pidx + 2 < MAX_LINE) {
+                            pattern[pidx++] = '\\';
+                            pattern[pidx++] = c;
+                        }
+                    } else {
+                        if (pidx + 1 < MAX_LINE) pattern[pidx++] = c;
                     }
-                    pattern[pidx++] = c;
                 }
             }
             i++;
@@ -189,31 +358,44 @@ static int parse_single_command(const char *seg, Command *cmd) {
 
         if (in_sq || in_dq) {
             fprintf(stderr, "Syntax error: unclosed quote\n");
+            free_command(cmd);
             return -1;
         }
 
         literal[lidx] = '\0';
         pattern[pidx] = '\0';
-        add_arg_with_glob(cmd, literal, pattern, has_wildcard);
+        if (add_arg_with_glob(cmd, literal, pattern, has_wildcard) < 0) {
+            free_command(cmd);
+            return -1;
+        }
     }
 
     cmd->argv[cmd->argc] = NULL;
     return 0;
 }
 
-/* Bước 2: Tách toán tử chạy nền (&) và tách pipeline theo dấu | */
+/* Bước 2: Tách toán tử chạy nền (&) và tách pipeline theo dấu | (tôn trọng ngoặc và \) */
 int parse_pipeline(const char *line, Pipeline *pl) {
     memset(pl, 0, sizeof(Pipeline));
     char *buf = strdup(line);
     if (!buf) return -1;
 
-    /* Kiểm tra dấu & ở cuối dòng lệnh (ngoài ngoặc) */
+    /* Kiểm tra dấu & ở cuối dòng lệnh (ngoài ngoặc và không bị escape) */
     int in_sq = 0, in_dq = 0;
     int last_amp = -1;
     for (int i = 0; buf[i] != '\0'; i++) {
-        if (buf[i] == '\'' && !in_dq) in_sq = !in_sq;
-        else if (buf[i] == '"' && !in_sq) in_dq = !in_dq;
-        else if (buf[i] == '&' && !in_sq && !in_dq) last_amp = i;
+        char c = buf[i];
+        if (!in_sq && c == '\\') {
+            char next = buf[i + 1];
+            if ((in_dq && (next == '"' || next == '`' || next == '\\')) ||
+                (!in_dq && next != '\0')) {
+                i++;
+                continue;
+            }
+        }
+        if (c == '\'' && !in_dq) in_sq = !in_sq;
+        else if (c == '"' && !in_sq) in_dq = !in_dq;
+        else if (c == '&' && !in_sq && !in_dq) last_amp = i;
     }
 
     if (last_amp != -1) {
@@ -230,12 +412,20 @@ int parse_pipeline(const char *line, Pipeline *pl) {
         }
     }
 
-    /* Tách các công đoạn qua dấu pipe (|) nằm ngoài ngoặc */
+    /* Tách các công đoạn qua dấu pipe (|) nằm ngoài ngoặc và không bị escape */
     in_sq = 0;
     in_dq = 0;
     char *start = buf;
     for (int i = 0; ; i++) {
         char c = buf[i];
+        if (!in_sq && c == '\\') {
+            char next = buf[i + 1];
+            if ((in_dq && (next == '"' || next == '`' || next == '\\')) ||
+                (!in_dq && next != '\0')) {
+                i++;
+                continue;
+            }
+        }
         if (c == '\'' && !in_dq) in_sq = !in_sq;
         else if (c == '"' && !in_sq) in_dq = !in_dq;
         else if ((c == '|' && !in_sq && !in_dq) || c == '\0') {
@@ -252,6 +442,7 @@ int parse_pipeline(const char *line, Pipeline *pl) {
                 return -1;
             }
             if (pl->cmds[pl->num_cmds].argc == 0) {
+                free_command(&pl->cmds[pl->num_cmds]);
                 if (pl->num_cmds > 0 || c == '|') {
                     fprintf(stderr, "Syntax error near unexpected token `|'\n");
                     free(buf);
@@ -272,10 +463,7 @@ int parse_pipeline(const char *line, Pipeline *pl) {
 
 void free_pipeline(Pipeline *pl) {
     for (int i = 0; i < pl->num_cmds; i++) {
-        for (int j = 0; j < pl->cmds[i].argc; j++) {
-            free(pl->cmds[i].argv[j]);
-        }
-        free(pl->cmds[i].in_file);
-        free(pl->cmds[i].out_file);
+        free_command(&pl->cmds[i]);
     }
+    pl->num_cmds = 0;
 }
