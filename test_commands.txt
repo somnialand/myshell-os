@@ -1,6 +1,8 @@
 pwd
 ls
 cat fruits.txt
+grep ERROR demo.log
+
 cat fruits.txt | wc -l
 cat fruits.txt | grep ap
 cat fruits.txt | grep ap | wc -l
@@ -10,6 +12,10 @@ echo "dong 2" >> out.txt
 cat < out.txt
 cat out.txt | wc -l
 rm -f out.txt
+
+echo -n "Khong xuong dong"
+echo -e "Hello\tMyShell\nLine 2"
+echo -e "Dung tai day\c bi bo qua"
 
 echo a     b
 echo "a     b"
@@ -24,10 +30,17 @@ echo *.log
 echo "*.txt"
 echo '*.txt'
 
+cat &
+cat fruits.txt | grep ap &
 sleep 5 &
 ps
 
 lenh_khong_ton_tai
 cat < khong_co_file.txt
+
+cd /tmp
+pwd
+cd
+pwd
 
 exit
